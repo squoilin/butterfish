@@ -1264,9 +1264,17 @@ type CommandParams struct {
 var commandRegex = regexp.MustCompile("^\\s*\\{\\s*\"cmd\"\\s*:\\s*\"(.*)\"\\s*\\}\\s*$")
 
 // Parse the arguments from the command function returned in a Chat completion.
-// We parse this with a regex rather than unmarshalling because the command
-// may contain unescaped quotes, which would cause the unmarshal to fail.
+// Valid JSON is decoded normally so escapes like \" and \\ become the
+// characters the model meant; returning the raw regex capture handed commands
+// such as grep -n \"error\" file to the shell with literal backslashes. The
+// regex is kept as a fallback for malformed arguments with unescaped quotes,
+// which would make the unmarshal fail.
 func parseCommandParams(params string) (string, error) {
+	var commandParams CommandParams
+	if err := json.Unmarshal([]byte(params), &commandParams); err == nil && commandParams.Cmd != "" {
+		return checkCommandIsSingleLine(commandParams.Cmd)
+	}
+
 	// get cmd value using commandRegex
 	matches := commandRegex.FindStringSubmatch(params)
 	if len(matches) != 2 {
@@ -1282,6 +1290,24 @@ func parseCommandParams(params string) (string, error) {
 		log.Printf("Uneven number of single quotes in command: %s", cmd)
 	}
 
+	return checkCommandIsSingleLine(cmd)
+}
+
+// The command is typed into the shell and waits for the user to press Enter
+// (unless unsafe mode). A decoded newline, CR, tab or other control character
+// would act as a keystroke: a newline runs the text before it without
+// confirmation. Surrounding whitespace is trimmed; anything else is returned
+// to the model as an error so it retries with a single-line command.
+func checkCommandIsSingleLine(cmd string) (string, error) {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return "", fmt.Errorf("The cmd value is empty")
+	}
+	for _, r := range cmd {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("The cmd value must be a single line without control characters (found %q); join multiple commands with && or ;", r)
+		}
+	}
 	return cmd, nil
 }
 
