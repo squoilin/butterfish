@@ -3228,11 +3228,52 @@ func RequestCancelableAutosuggest(
 		return
 	}
 
+	suggestion := stripThinkBlocks(response.Completion)
+	if strings.TrimSpace(suggestion) == "" {
+		if suggestion != response.Completion {
+			log.Printf("Autosuggest discarded: response was only reasoning text")
+		}
+		return
+	}
+
 	autoSuggest := &AutosuggestResult{
 		Command:    currCommand,
-		Suggestion: response.Completion,
+		Suggestion: suggestion,
 	}
 	autosuggestChan <- autoSuggest
+}
+
+// stripThinkBlocks removes inline <think>...</think> reasoning from a model
+// completion. Local reasoning models served through OpenAI-compatible servers
+// (e.g. LFM3 or Qwen on llama.cpp) can start with <think> even when reasoning
+// is disabled; when the output token cap is hit before </think>, the server
+// returns the unclosed block as plain output text, which would otherwise be
+// shown as the autosuggestion. An unclosed block is cut to the end of the text.
+func stripThinkBlocks(text string) string {
+	const openTag, closeTag = "<think>", "</think>"
+	if !strings.Contains(text, openTag) && !strings.Contains(text, closeTag) {
+		return text
+	}
+	// A leading </think> without an opening tag means the server put the
+	// opening tag in the prompt template: everything before it is reasoning.
+	if closeIdx := strings.Index(text, closeTag); closeIdx >= 0 {
+		if openIdx := strings.Index(text, openTag); openIdx < 0 || openIdx > closeIdx {
+			text = text[closeIdx+len(closeTag):]
+		}
+	}
+	for {
+		start := strings.Index(text, openTag)
+		if start < 0 {
+			break
+		}
+		end := strings.Index(text[start:], closeTag)
+		if end < 0 {
+			text = text[:start]
+			break
+		}
+		text = text[:start] + text[start+end+len(closeTag):]
+	}
+	return strings.TrimSpace(text)
 }
 
 // Given a PID, this function identifies all the child PIDs of the given PID
