@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# butterfish-local: run butterfish against local OpenAI-compatible servers
+# (llama.cpp llama-server, Ollama, vLLM, ...).
+#
+# For each role it picks the first reachable endpoint listed in an endpoints
+# file, warns when a preferred one is down, and falls back:
+#   main         prompts, Agent Mode (!) and Action Mode (@)
+#   autosuggest  inline command suggestions (should be small and fast);
+#                disabled with a warning when none is reachable
+#
+# Endpoints file: $BUTTERFISH_ENDPOINTS, else ~/.config/butterfish/endpoints.conf
+# (see endpoints.conf.example). Flags given on the command line always win:
+# -u/--base-url or -m/--model skip the main selection, -a, -A or
+# --autosuggest-base-url skip the autosuggest selection, -r and --llm-timeout
+# override the endpoint options.
+#
+# Environment:
+#   BUTTERFISH_REAL           real butterfish binary (default ~/.local/libexec/butterfish)
+#   BUTTERFISH_ENDPOINTS      endpoints file
+#   BUTTERFISH_BASE_URL + BUTTERFISH_MODEL   extra main endpoint tried first
+#   BUTTERFISH_PROBE_TIMEOUT  seconds per reachability probe (default 2)
+set -uo pipefail
+
+REAL="${BUTTERFISH_REAL:-$HOME/.local/libexec/butterfish}"
+CONF="${BUTTERFISH_ENDPOINTS:-${XDG_CONFIG_HOME:-$HOME/.config}/butterfish/endpoints.conf}"
+PROBE_TIMEOUT="${BUTTERFISH_PROBE_TIMEOUT:-2}"
+
+if [[ -t 2 ]]; then
+  C_WARN=$'\e[33m' C_INFO=$'\e[2m' C_OFF=$'\e[0m'
+else
+  C_WARN="" C_INFO="" C_OFF=""
+fi
+warn() { printf '%sbutterfish: %s%s\n' "$C_WARN" "$*" "$C_OFF" >&2; }
+info() { printf '%sbutterfish: %s%s\n' "$C_INFO" "$*" "$C_OFF" >&2; }
+
+if [[ ! -x "$REAL" ]]; then
+  echo "butterfish binary not found at $REAL (set BUTTERFISH_REAL)" >&2
+  exit 1
+fi
+
+args=("$@")
+
+# ---- what did the user already decide on the command line? -----------------
+cmd="" cmd_index=-1
+has_url=0 has_model=0 has_as=0 has_r=0 has_timeout=0
+i=0
+while [[ $i -lt ${#args[@]} ]]; do
+  a="${args[$i]}"
+  case "$a" in
+    -u|--base-url) has_url=1; i=$((i + 1)) ;;
+    -u=*|--base-url=*) has_url=1 ;;
+    -m|--model) has_model=1; i=$((i + 1)) ;;
+    -m=*|--model=*) has_model=1 ;;
+    -a|--autosuggest-model|--autosuggest-base-url) has_as=1; i=$((i + 1)) ;;
+    -a=*|--autosuggest-model=*|--autosuggest-base-url=*|-A|--autosuggest-disabled) has_as=1 ;;
+    -r|--reasoning-effort) has_r=1; i=$((i + 1)) ;;
+    -r=*|--reasoning-effort=*) has_r=1 ;;
+    --llm-timeout) has_timeout=1; i=$((i + 1)) ;;
+    --llm-timeout=*) has_timeout=1 ;;
+    -h|--help|-V|--version) ;;
+    -*) ;;
+    *) [[ $cmd_index -lt 0 ]] && { cmd="$a"; cmd_index=$i; } ;;
+  esac
+  i=$((i + 1))
+done
+
+if [[ ! -f "$CONF" && -z "${BUTTERFISH_BASE_URL:-}" ]]; then
+  warn "no endpoints file at $CONF; running with butterfish's own defaults (see contrib/local-llm/endpoints.conf.example)"
+  exec "$REAL" "${args[@]+"${args[@]}"}"
+fi
+
+# ---- endpoints ----------------------------------------------------------------
+# parallel arrays, one entry per candidate, in file order
+c_role=() c_url=() c_model=() c_reasoning=() c_timeout=() c_start=()
+
+add_candidate() { # role url model reasoning timeout start
+  c_role+=("$1") c_url+=("$2") c_model+=("$3") c_reasoning+=("$4") c_timeout+=("$5") c_start+=("$6")
+}
+
+if [[ -n "${BUTTERFISH_BASE_URL:-}" ]]; then
+  add_candidate main "$BUTTERFISH_BASE_URL" "${BUTTERFISH_MODEL:-}" "" "" ""
+fi
+
+if [[ -f "$CONF" ]]; then
+  lineno=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    line="${line%%#*}"
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    read -r role url model rest <<<"$line"
+    if [[ -z "${model:-}" || ( "$role" != main && "$role" != autosuggest ) ]]; then
+      warn "$CONF:$lineno: ignored, expected '<main|autosuggest> <base_url> <model> [options]'"
+      continue
+    fi
+    reasoning="" timeout="" start=""
+    rest="${rest:-}"
+    while [[ -n "$rest" ]]; do
+      rest="${rest#"${rest%%[![:space:]]*}"}"   # trim leading blanks
+      [[ -z "$rest" ]] && break
+      case "$rest" in
+        start=*) start="${rest#start=}"; break ;;   # rest of the line
+        reasoning=*) word="${rest%%[[:space:]]*}"; reasoning="${word#reasoning=}" ;;
+        timeout=*) word="${rest%%[[:space:]]*}"; timeout="${word#timeout=}" ;;
+        *) word="${rest%%[[:space:]]*}"; warn "$CONF:$lineno: unknown option '$word'" ;;
+      esac
+      [[ "$rest" == *[[:space:]]* ]] && rest="${rest#*[[:space:]]}" || rest=""
+    done
+    add_candidate "$role" "$url" "$model" "$reasoning" "$timeout" "$start"
+  done <"$CONF"
+fi
+
+# ---- probing --------------------------------------------------------------------
+# probe <base_url> <model>: 0 = serves the model, 1 = unreachable,
+# 2 = reachable but the model is not listed (PROBE_IDS = what it serves),
+# 3 = reachable but GET /models failed (PROBE_HTTP = status), so the model
+#     cannot be checked
+declare -A probe_cache=()
+PROBE_IDS="" PROBE_HTTP=""
+probe() {
+  local base="${1%/}" model="$2" out body code key
+  base="${base%/responses}"
+  key="$base"
+  if [[ -z "${probe_cache[$key]+x}" ]]; then
+    # last line of the output is the HTTP status (000 = no connection)
+    out=$(curl -s -m "$PROBE_TIMEOUT" -w '\n%{http_code}' "$base/models" 2>/dev/null) || true
+    probe_cache[$key]="$out"
+  fi
+  out="${probe_cache[$key]}"
+  code="${out##*$'\n'}"
+  body=$(printf '%s' "${out%$'\n'*}" | tr -d ' \t\r\n')
+  [[ -z "$code" || "$code" == 000 ]] && return 1
+  if [[ "$code" != 200 ]]; then
+    PROBE_HTTP="$code"
+    return 3
+  fi
+  # no model given: any reachable server will do
+  [[ -z "$model" ]] && return 0
+  [[ "$body" == *"\"id\":\"$model\""* ]] && return 0
+  PROBE_IDS=$(grep -o '"id":"[^"]*"' <<<"$body" | sed 's/^"id":"//; s/"$//' | paste -sd, -)
+  return 2
+}
+
+describe() { # index -> "model at url"
+  printf '%s at %s' "${c_model[$1]:-(any model)}" "${c_url[$1]}"
+}
+
+start_hint() { # index
+  [[ -n "${c_start[$1]}" ]] && printf ' (start it with: %s)' "${c_start[$1]}"
+}
+
+# select_role <role>: sets SEL to the chosen candidate index (-1 if none),
+# printing warnings for each preferred candidate that is skipped
+select_role() {
+  local role="$1" idx first=-1 skipped=()
+  SEL=-1
+  for idx in "${!c_role[@]}"; do
+    [[ "${c_role[$idx]}" == "$role" ]] || continue
+    [[ $first -lt 0 ]] && first=$idx
+    probe "${c_url[$idx]}" "${c_model[$idx]}"
+    case $? in
+      0) SEL=$idx; break ;;
+      1) skipped+=("$(describe "$idx") is not reachable$(start_hint "$idx")") ;;
+      2) skipped+=("$(describe "$idx"): the server is up but serves ${PROBE_IDS:-no models}, not ${c_model[$idx]}") ;;
+      3) # it answers but cannot list models: use it, the model is unchecked
+        skipped+=("$(describe "$idx"): the server answers but GET /models returned HTTP $PROBE_HTTP, so the model could not be checked; using it")
+        SEL=$idx; break ;;
+    esac
+  done
+  local msg
+  for msg in "${skipped[@]+"${skipped[@]}"}"; do
+    warn "$role: $msg"
+  done
+  FIRST=$first
+}
+
+prefix=()      # global flags, before the subcommand
+shell_flags=() # flags placed right after the subcommand
+main_desc="" as_desc=""
+
+# main endpoint
+if [[ $has_url -eq 0 && $has_model -eq 0 ]]; then
+  select_role main
+  pick=$SEL
+  if [[ $pick -lt 0 ]]; then
+    if [[ $FIRST -lt 0 ]]; then
+      warn "main: no endpoint configured in $CONF; using butterfish's defaults"
+    else
+      pick=$FIRST
+      warn "main: no endpoint is reachable; prompts will fail until one is started. Using $(describe "$pick") once it is up."
+    fi
+  elif [[ $pick -ne $FIRST ]]; then
+    warn "main: falling back to $(describe "$pick")"
+  fi
+  if [[ $pick -ge 0 ]]; then
+    prefix+=(-u "${c_url[$pick]}")
+    [[ -n "${c_model[$pick]}" ]] && shell_flags+=(-m "${c_model[$pick]}")
+    if [[ "$cmd" == shell ]]; then
+      [[ $has_r -eq 0 && -n "${c_reasoning[$pick]}" ]] && shell_flags+=(-r "${c_reasoning[$pick]}")
+      [[ $has_timeout -eq 0 && -n "${c_timeout[$pick]}" ]] && shell_flags+=(--llm-timeout "${c_timeout[$pick]}")
+    fi
+    main_desc="$(describe "$pick")"
+  fi
+fi
+
+# autosuggest endpoint (shell only)
+if [[ "$cmd" == shell && $has_as -eq 0 ]]; then
+  select_role autosuggest
+  if [[ $SEL -ge 0 ]]; then
+    shell_flags+=(--autosuggest-base-url "${c_url[$SEL]}" -a "${c_model[$SEL]}")
+    as_desc="$(describe "$SEL")"
+  elif [[ $FIRST -ge 0 ]]; then
+    shell_flags+=(-A)
+    warn "autosuggest: disabled, no autosuggest endpoint is reachable"
+    as_desc="disabled"
+  elif [[ -n "$main_desc" && -n "${c_model[$pick]}" ]]; then
+    # no autosuggest endpoint configured: use the main endpoint and model
+    # rather than butterfish's OpenAI default model name
+    shell_flags+=(-a "${c_model[$pick]}")
+    as_desc="same as prompts"
+  fi
+fi
+
+if [[ "$cmd" == shell ]]; then
+  [[ -n "$main_desc" ]] && info "prompts/agent: $main_desc${as_desc:+ | autosuggest: $as_desc}"
+fi
+
+# -m is only accepted by shell and prompt
+if [[ "$cmd" != shell && "$cmd" != prompt ]]; then
+  filtered=() skip=0
+  for f in "${shell_flags[@]+"${shell_flags[@]}"}"; do
+    if [[ $skip -eq 1 ]]; then skip=0; continue; fi
+    [[ "$f" == -m ]] && { skip=1; continue; }
+    filtered+=("$f")
+  done
+  shell_flags=("${filtered[@]+"${filtered[@]}"}")
+fi
+
+if [[ $cmd_index -ge 0 ]]; then
+  args=("${args[@]:0:$((cmd_index + 1))}" "${shell_flags[@]+"${shell_flags[@]}"}" "${args[@]:$((cmd_index + 1))}")
+fi
+exec "$REAL" "${prefix[@]+"${prefix[@]}"}" "${args[@]+"${args[@]}"}"

@@ -1,0 +1,26 @@
+# Endpoints for butterfish-local, tried in order for each role; the first one
+# that is reachable and serves the model is used. Copy to
+# ~/.config/butterfish/endpoints.conf (or point BUTTERFISH_ENDPOINTS at it).
+#
+# <role>       <base_url>                  <model>      [options]
+#
+# role         main         prompts, Agent Mode (!) and Action Mode (@)
+#              autosuggest  inline suggestions; use a small fast model with
+#                           reasoning off. Disabled if none is reachable.
+# base_url     OpenAI-compatible API root serving /models and /responses
+# model        id as listed by GET <base_url>/models
+# options      reasoning=<none|low|medium|high>  sent as -r (main only).
+#                Use none for small models: thinking makes each step slow
+#                and breaks tool calls.
+#              timeout=<ms>  per Agent/Action Mode request (main only)
+#              start=<command>  shown in warnings when the endpoint is down;
+#                must be the last option (takes the rest of the line)
+
+# llama.cpp llama-server, a capable model first
+main         http://127.0.0.1:8080/v1    qwen-large   reasoning=none timeout=120000 start=llama-server -m /models/qwen-large.gguf --port 8080 --jinja
+# a small fast model as fallback
+main         http://127.0.0.1:8081/v1    small-model  reasoning=none start=llama-server -m /models/small.gguf --port 8081 --jinja
+# Ollama serves /v1/responses too (ids as in `ollama list`)
+#main        http://127.0.0.1:11434/v1   gemma4:26b   reasoning=none timeout=180000 start=sudo systemctl start ollama
+
+autosuggest  http://127.0.0.1:8081/v1    small-model  start=llama-server -m /models/small.gguf --port 8081 --jinja
