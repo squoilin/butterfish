@@ -217,7 +217,12 @@ func incompleteAnsiSequence(buf []byte) bool {
 }
 
 // from https://github.com/acarl005/stripansi/blob/master/stripansi.go
-const ansiPattern = "[\u001B\u009B][[\\]()#;?]*(?:(?:(?:[a-zA-Z\\d]*(?:;[a-zA-Z\\d]*)*)?\u0007)|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PRZcf-ntqry=><~]))"
+// The first alternative removes a whole OSC sequence (ESC ] ... BEL or ESC \),
+// e.g. the xterm title "\e]0;user@host: ~\a" that Debian/Ubuntu put in PS1.
+// The second (from ansi-regex) only matches OSC payloads made of [a-zA-Z0-9;],
+// so it stripped just "\e]0" and left ";user@host: ~" in the shell history.
+const ansiPattern = "(?:(?:\u001B\\]|\u009D)[^\u0007\u001B]*(?:\u0007|\u001B\\\\))|" +
+	"[\u001B\u009B][[\\]()#;?]*(?:(?:(?:[a-zA-Z\\d]*(?:;[a-zA-Z\\d]*)*)?\u0007)|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PRZcf-ntqry=><~]))"
 
 var ansiRegexp = regexp.MustCompile(ansiPattern)
 
