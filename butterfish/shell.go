@@ -185,6 +185,12 @@ type HistoryBuffer struct {
 	ShellCall       *util.ShellCall
 	ShellCallOutput *util.ShellCallOutput
 
+	// Rejected marks a function call whose arguments could not be used (and
+	// the error sent back for it). Only the most recent rejected exchange is
+	// sent to the model, so it can retry; older ones are left out because
+	// small models imitate their own malformed calls.
+	Rejected bool
+
 	// This is to cache tokenization plus truncation of the content
 	// It maps from encoding name to the tokenization of the output
 	Tokenizations map[string]Tokenization
@@ -409,15 +415,92 @@ func (this *ShellHistory) GetLastNBytes(numBytes int, truncateLength int) []util
 }
 
 func (this *ShellHistory) IterateBlocks(cb func(block *HistoryBuffer) bool) {
+	this.IterateBlocksFrom(0, func(_ int, block *HistoryBuffer) bool { return cb(block) })
+}
+
+// IterateBlocksFrom walks the blocks from newest to oldest, stopping at
+// index minIndex (inclusive). The callback gets each block's index.
+func (this *ShellHistory) IterateBlocksFrom(minIndex int, cb func(index int, block *HistoryBuffer) bool) {
 	this.mutex.Lock()
 	defer this.mutex.Unlock()
 
-	for i := len(this.Blocks) - 1; i >= 0; i-- {
-		cont := cb(this.Blocks[i])
+	if minIndex < 0 {
+		minIndex = 0
+	}
+	for i := len(this.Blocks) - 1; i >= minIndex; i-- {
+		cont := cb(i, this.Blocks[i])
 		if !cont {
 			break
 		}
 	}
+}
+
+// ShellIOWindowStart returns the index of the oldest of the last n plain
+// shell input/output blocks before index end (n <= 0 returns end).
+func (this *ShellHistory) ShellIOWindowStart(end, n int) int {
+	this.mutex.Lock()
+	defer this.mutex.Unlock()
+	if end > len(this.Blocks) {
+		end = len(this.Blocks)
+	}
+	start := end
+	for i := end - 1; i >= 0 && n > 0; i-- {
+		if isShellIOBlock(this.Blocks[i]) {
+			start = i
+			n--
+		}
+	}
+	return start
+}
+
+// Len returns the number of history blocks.
+func (this *ShellHistory) Len() int {
+	this.mutex.Lock()
+	defer this.mutex.Unlock()
+	return len(this.Blocks)
+}
+
+// RejectFunctionCall marks the function call with the given call ID (or the
+// last function call if callID is empty) and any output already recorded for
+// it as rejected, and replaces its arguments with emptyParams so the
+// malformed text is never sent back to the model.
+func (this *ShellHistory) RejectFunctionCall(name, callID, emptyParams string) {
+	this.mutex.Lock()
+	defer this.mutex.Unlock()
+
+	for i := len(this.Blocks) - 1; i >= 0; i-- {
+		block := this.Blocks[i]
+		if block.FunctionName != name || block.ToolCallID != callID {
+			continue
+		}
+		block.Rejected = true
+		if block.Type == historyTypeLLMOutput {
+			block.FunctionParams = emptyParams
+			return
+		}
+	}
+}
+
+// MarkLastBlockRejected flags the newest block, used for the error output
+// sent back for a rejected function call.
+func (this *ShellHistory) MarkLastBlockRejected() {
+	this.mutex.Lock()
+	defer this.mutex.Unlock()
+	if n := len(this.Blocks); n > 0 {
+		this.Blocks[n-1].Rejected = true
+	}
+}
+
+// LastShellInput returns the most recent command the user ran in the shell.
+func (this *ShellHistory) LastShellInput() string {
+	this.mutex.Lock()
+	defer this.mutex.Unlock()
+	for i := len(this.Blocks) - 1; i >= 0; i-- {
+		if this.Blocks[i].Type == historyTypeShellInput {
+			return this.Blocks[i].Content.String()
+		}
+	}
+	return ""
 }
 
 // This is not thread safe
@@ -497,14 +580,24 @@ type ShellState struct {
 	AutosuggestMaxTokens int
 
 	// The current state of the shell
-	State                         int
-	SpecialMode                   bool
-	SpecialModeType               specialModeType
-	SpecialModeBuffer             string
-	SpecialModeGoal               string
-	LastAgentModePrompt           string
-	SpecialModeUnsafe             bool
-	AgentModePromptErrorTries     int
+	State                     int
+	SpecialMode               bool
+	SpecialModeType           specialModeType
+	SpecialModeBuffer         string
+	SpecialModeGoal           string
+	LastAgentModePrompt       string
+	SpecialModeUnsafe         bool
+	AgentModePromptErrorTries int
+	// History length when the current Agent/Action Mode goal started
+	SpecialModeHistoryStart int
+	// set once the bell was rung for input dropped during the current wait
+	inputIgnoredBellRung bool
+	// special-mode usage hints already shown in this session
+	specialModeHintsShown map[string]bool
+	// a proposed command is waiting for Enter and the user typed nothing yet
+	stagedCommandUntouched bool
+	// Unusable command calls in a row in the current Agent/Action Mode goal
+	RejectedCommandCount          int
 	ActiveFunction                string
 	ActiveFunctionCallID          string
 	ActiveShellMaxOutputLength    int64
@@ -559,6 +652,9 @@ func (this *ShellState) setState(state int) {
 	}
 
 	this.State = state
+	if state == statePromptResponse {
+		this.inputIgnoredBellRung = false
+	}
 }
 
 func (this *ShellState) isAgentMode() bool {
@@ -605,6 +701,8 @@ func (this *ShellState) clearSpecialMode() {
 	this.LastAgentModePrompt = ""
 	this.SpecialModeBuffer = ""
 	this.AgentModePromptErrorTries = 0
+	this.RejectedCommandCount = 0
+	this.stagedCommandUntouched = false
 	this.ActiveFunction = ""
 	this.ActiveFunctionCallID = ""
 	this.ActiveShellMaxOutputLength = 0
@@ -663,6 +761,22 @@ func (this *ShellState) startAgentShellCommand(
 	if submit {
 		this.writeChild([]byte("\n"))
 	}
+	this.stagedCommandUntouched = !submit
+}
+
+// newRequestOverStagedCommand handles a "!" or "@" typed as the first key
+// while a proposed command waits for Enter. That is a new request, not an
+// edit: appended to the staged command it ran e.g.
+// "cat /proc/version@list the usb devices". The current mode is left as with
+// Ctrl-C (the staged command is discarded, not run) and the keys are
+// processed again as the start of the new request.
+func (this *ShellState) newRequestOverStagedCommand(data []byte) ([]byte, bool) {
+	if !this.stagedCommandUntouched || len(data) == 0 || (data[0] != '!' && data[0] != '@') {
+		return nil, false
+	}
+	this.stagedCommandUntouched = false
+	log.Printf("New request typed over a staged command, leaving %s", this.specialModeNameLower())
+	return append([]byte{0x03}, data...), true
 }
 
 func (this *ShellState) promptColorForString(prompt string) string {
@@ -1278,7 +1392,9 @@ func parseCommandParams(params string) (string, error) {
 	// get cmd value using commandRegex
 	matches := commandRegex.FindStringSubmatch(params)
 	if len(matches) != 2 {
-		return "", fmt.Errorf("Unable to parse command params: %s", params)
+		// the raw params stay in the log only: the error goes back to the model
+		log.Printf("Unable to parse command params: %s", params)
+		return "", fmt.Errorf("the arguments were not JSON of the form {\"cmd\": \"<command>\"}")
 	}
 	cmd := matches[1]
 
@@ -1418,7 +1534,9 @@ func (this *ShellState) Mux() {
 			}
 
 			historyData := output.Completion
-			if historyData != "" {
+			// a failed request carries the error text as its completion; it is
+			// shown to the user but not kept as something the model said
+			if historyData != "" && output.Error == "" {
 				this.History.Append(historyTypeLLMOutput, historyData)
 			}
 			if output.FunctionName != "" {
@@ -1686,8 +1804,16 @@ func (this *ShellState) ParentInput(ctx context.Context, data []byte) []byte {
 			}
 		}
 
-		// If we're in the middle of a prompt response we ignore all other input
-		return data
+		// While waiting for the model, other input is dropped rather than
+		// buffered: replaying it after the answer arrived ran stale keystrokes,
+		// e.g. a new "@request" typed during an agent step reached the shell as
+		// a command. Ring the bell once per wait so the user knows.
+		if !this.inputIgnoredBellRung {
+			this.inputIgnoredBellRung = true
+			this.ParentOut.Write([]byte{'\a'})
+		}
+		log.Printf("Ignoring %d bytes of input while waiting for the model", len(data))
+		return nil
 
 	case stateNormal:
 		if this.SpecialMode && this.ActiveFunction != "" {
@@ -1705,6 +1831,10 @@ func (this *ShellState) ParentInput(ctx context.Context, data []byte) []byte {
 				this.writeChild([]byte{data[0]})
 				return data[1:]
 			}
+			if leftover, ok := this.newRequestOverStagedCommand(data); ok {
+				return leftover
+			}
+			this.stagedCommandUntouched = false
 			this.writeChild(data)
 			return nil
 		}
@@ -1883,6 +2013,10 @@ func (this *ShellState) ParentInput(ctx context.Context, data []byte) []byte {
 		}
 
 	case stateShell:
+		if leftover, ok := this.newRequestOverStagedCommand(data); ok {
+			return leftover
+		}
+		this.stagedCommandUntouched = false
 		if hasCarriageReturn { // user is submitting a command
 			this.ClearAutosuggest(this.Color.Command)
 
@@ -2020,7 +2154,7 @@ func (this *ShellState) PrintHelp() {
 func (this *ShellState) PrintHistory() {
 	maxHistoryBlockTokens := this.Butterfish.Config.ShellMaxHistoryBlockTokens
 	historyBlocks, _ := getHistoryBlocksByTokens(this.History, this.getPromptEncoder(),
-		maxHistoryBlockTokens, this.PromptMaxTokens, 4)
+		maxHistoryBlockTokens, this.PromptMaxTokens, 4, historyWindow{})
 	strBuilder := strings.Builder{}
 
 	for _, block := range historyBlocks {
@@ -2063,10 +2197,17 @@ func (this *ShellState) AgentModeStart() {
 	this.SpecialModeType = specialModeAgent
 	this.SpecialModeGoal = goal
 	this.AgentModePromptErrorTries = 0
+	this.RejectedCommandCount = 0
+	this.SpecialModeHistoryStart = this.History.Len()
 	this.Prompt.Clear()
 
 	prompt := "Start now."
 	log.Printf("Starting agent mode: %s", this.SpecialModeGoal)
+	if this.SpecialModeUnsafe {
+		this.showSpecialModeHint("agent-unsafe", "Unsafe agent mode: commands run without confirmation. Ctrl-C stops.")
+	} else {
+		this.showSpecialModeHint("agent", "Agent mode: press Enter to run each proposed command, Ctrl-C to stop. Typing is ignored while the model works.")
+	}
 	this.agentModePrompt(prompt)
 }
 
@@ -2087,9 +2228,14 @@ func (this *ShellState) ActionModeStart() {
 	this.SpecialMode = true
 	this.SpecialModeType = specialModeAction
 	this.SpecialModeGoal = request
+	this.RejectedCommandCount = 0
+	this.SpecialModeHistoryStart = this.History.Len()
 	this.Prompt.Clear()
 
 	log.Printf("Starting action mode: %s", this.SpecialModeGoal)
+	if !this.SpecialModeUnsafe {
+		this.showSpecialModeHint("action", "Action mode: press Enter to run the proposed command, Ctrl-C to cancel.")
+	}
 	this.actionModePrompt("Start now.")
 	this.History.Append(historyTypePrompt, rawPrompt)
 }
@@ -2206,7 +2352,17 @@ func isNonRetryablePromptError(err string) bool {
 	err = strings.ToLower(err)
 	return strings.Contains(err, "400 bad request") ||
 		strings.Contains(err, "invalid_request_error") ||
-		strings.Contains(err, "missing required parameter")
+		strings.Contains(err, "missing required parameter") ||
+		isServerUnreachableError(err)
+}
+
+// isServerUnreachableError reports errors where retrying immediately is
+// pointless because nothing is listening at the base URL.
+func isServerUnreachableError(err string) bool {
+	err = strings.ToLower(err)
+	return strings.Contains(err, "connection refused") ||
+		strings.Contains(err, "no such host") ||
+		strings.Contains(err, "network is unreachable")
 }
 
 func (this *ShellState) retryAgentModePromptError(output *util.CompletionResponse) bool {
@@ -2227,6 +2383,59 @@ func (this *ShellState) retryAgentModePromptError(output *util.CompletionRespons
 		this.Color.AgentMode, this.AgentModePromptErrorTries, maxAgentModePromptErrorRetries, this.Color.Command)
 	this.agentModePrompt(this.LastAgentModePrompt)
 	return true
+}
+
+// showSpecialModeHint prints a one-line usage hint the first time a special
+// mode starts in this session.
+func (this *ShellState) showSpecialModeHint(key, text string) {
+	if this.specialModeHintsShown == nil {
+		this.specialModeHintsShown = map[string]bool{}
+	}
+	if this.specialModeHintsShown[key] {
+		return
+	}
+	this.specialModeHintsShown[key] = true
+	fmt.Fprintf(this.specialModeAnswerWriter(), "%s%s%s\n", this.Color.Autosuggest, text, this.Color.Command)
+}
+
+// Default timeout for each Agent/Action Mode LLM request.
+const defaultLLMRequestTimeout = 60 * time.Second
+
+func (this *ShellState) llmRequestTimeout() time.Duration {
+	if this.Butterfish.Config.ShellLLMTimeout > 0 {
+		return this.Butterfish.Config.ShellLLMTimeout
+	}
+	return defaultLLMRequestTimeout
+}
+
+// Agent/Action Mode stops after this many unusable command calls in a row;
+// small local models can otherwise retry malformed calls for minutes.
+const maxRejectedCommandCalls = 3
+
+// rejectCommandCall handles a command call whose arguments could not be used.
+// The call is scrubbed in history (its malformed arguments are never sent back,
+// since models imitate them), the error is recorded as its output, and the
+// model is asked to retry, unless it already failed maxRejectedCommandCalls
+// times in a row, in which case the special mode ends. respond is
+// AgentModeFunctionResponse or ActionModeFunctionResponse.
+func (this *ShellState) rejectCommandCall(err error, respond func(string)) {
+	log.Printf("Rejected function arguments: %s", err)
+	this.History.RejectFunctionCall(this.ActiveFunction, this.ActiveFunctionCallID, `{"cmd":""}`)
+	this.RejectedCommandCount++
+
+	modelStr := fmt.Sprintf("Rejected, nothing was run: %s. Call the command function again with exactly one single-line shell command as cmd.", err)
+	this.History.AppendFunctionOutput(this.ActiveFunction, this.ActiveFunctionCallID, modelStr)
+	this.History.MarkLastBlockRejected()
+
+	if this.RejectedCommandCount >= maxRejectedCommandCalls {
+		fmt.Fprintf(this.specialModeAnswerWriter(),
+			"%s%s stopped: the model returned %d unusable commands in a row. Try again, rephrase the request, or use a more capable model.%s\n",
+			this.Color.Error, this.specialModeName(), this.RejectedCommandCount, this.Color.Command)
+		this.clearSpecialMode()
+		return
+	}
+	// the output is already recorded, so respond with "" to only re-prompt
+	respond("")
 }
 
 func (this *ShellState) AgentModeFunction(output *util.CompletionResponse) {
@@ -2275,12 +2484,10 @@ func (this *ShellState) AgentModeFunction(output *util.CompletionResponse) {
 		log.Printf("Agent mode command: %s", output.FunctionParameters)
 		cmd, err := parseCommandParams(output.FunctionParameters)
 		if err != nil {
-			// we failed to parse the command json, send error back to model
-			log.Printf("Error parsing function arguments: %s", err)
-			modelStr := fmt.Sprintf("Error parsing your json, try again: %s", err)
-			this.AgentModeFunctionResponse(modelStr)
+			this.rejectCommandCall(err, this.AgentModeFunctionResponse)
 			return
 		}
+		this.RejectedCommandCount = 0
 		log.Printf("Agent mode command: %s", cmd)
 		this.startAgentShellCommand(output, "command", this.ActiveFunctionCallID, 0, cmd, this.SpecialModeUnsafe)
 
@@ -2348,11 +2555,10 @@ func (this *ShellState) ActionModeFunction(output *util.CompletionResponse) {
 		this.PromptSuffixCounter = 0
 		cmd, err := parseCommandParams(output.FunctionParameters)
 		if err != nil {
-			log.Printf("Error parsing function arguments: %s", err)
-			modelStr := fmt.Sprintf("Error parsing your json, try again: %s", err)
-			this.ActionModeFunctionResponse(modelStr)
+			this.rejectCommandCall(err, this.ActionModeFunctionResponse)
 			return
 		}
+		this.RejectedCommandCount = 0
 		log.Printf("Action mode command: %s", cmd)
 		this.ActionModeCommandHandoff()
 		if this.SpecialModeUnsafe {
@@ -2363,6 +2569,7 @@ func (this *ShellState) ActionModeFunction(output *util.CompletionResponse) {
 			this.Command.SetTerminalWidth(this.TerminalWidth)
 			this.Command.WriteNoRender(cmd)
 			this.setState(stateShell)
+			this.stagedCommandUntouched = true
 		}
 		fmt.Fprintf(this.ChildIn, "%s", cmd)
 		if this.SpecialModeUnsafe {
@@ -2565,7 +2772,7 @@ func (this *ShellState) getAgentModeSystemPrompt() (string, error) {
 
 func (this *ShellState) agentModePrompt(lastPrompt string) {
 	this.setState(statePromptResponse)
-	requestCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	requestCtx, cancel := context.WithTimeout(context.Background(), this.llmRequestTimeout())
 	this.PromptResponseCancel = cancel
 
 	sysMsg, err := this.getAgentModeSystemPrompt()
@@ -2614,7 +2821,7 @@ func (this *ShellState) agentModePrompt(lastPrompt string) {
 
 func (this *ShellState) actionModePrompt(lastPrompt string) {
 	this.setState(statePromptResponse)
-	requestCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	requestCtx, cancel := context.WithTimeout(context.Background(), this.llmRequestTimeout())
 	this.PromptResponseCancel = cancel
 
 	sysMsg, err := this.Butterfish.PromptLibrary.GetPrompt(
@@ -2703,7 +2910,25 @@ func (this *ShellState) AssembleChat(prompt, sysMsg, functions string, reserveFo
 
 	return assembleChat(prompt, sysMsg, functions, this.History,
 		this.Butterfish.Config.ShellPromptModel, this.getPromptEncoder(),
-		maxPromptTokens, maxHistoryBlockTokens, maxCombinedPromptTokens)
+		maxPromptTokens, maxHistoryBlockTokens, maxCombinedPromptTokens,
+		this.historyWindow())
+}
+
+// historyWindow limits what an Agent Mode or Action Mode goal sees: the blocks
+// recorded since the goal started, plus the last ShellAgentHistoryBlocks
+// blocks of plain shell input/output from before it (e.g. "why did that fail?").
+// Earlier goals, their tool calls and large old outputs are left out; small
+// models otherwise mix goals up. Other requests see the whole history.
+func (this *ShellState) historyWindow() historyWindow {
+	if !this.SpecialMode {
+		return historyWindow{}
+	}
+	keep := this.Butterfish.Config.ShellAgentHistoryBlocks
+	if keep < 0 {
+		return historyWindow{}
+	}
+	floor := this.History.ShellIOWindowStart(this.SpecialModeHistoryStart, keep)
+	return historyWindow{minIndex: floor, goalStart: this.SpecialModeHistoryStart}
 }
 
 func (this *ShellState) shellResponseTokenReserve() int {
@@ -2726,6 +2951,7 @@ func assembleChat(
 	maxPromptTokens int,
 	maxHistoryBlockTokens int,
 	maxTokens int,
+	window historyWindow,
 ) (string, []util.HistoryBlock, error) {
 
 	tokensPerMessage := NumTokensPerMessageForModel(model)
@@ -2767,7 +2993,8 @@ func assembleChat(
 		encoder,
 		maxHistoryBlockTokens,
 		maxTokens-usedTokens,
-		tokensPerMessage)
+		tokensPerMessage,
+		window)
 	usedTokens += historyTokens
 
 	if usedTokens > maxTokens {
@@ -2782,18 +3009,48 @@ func assembleChat(
 // the maxHistoryBlockTokens number. Each block will start at a baseline of
 // tokensPerMessage number of tokens.
 // We return the history blocks and the number of tokens it uses.
+// historyWindow selects which history blocks a request sees. The zero value
+// means the whole history.
+type historyWindow struct {
+	// oldest block index sent
+	minIndex int
+	// blocks before this index are only sent if they are plain shell input or
+	// output: the model's messages and tool calls from an earlier goal are left
+	// out, or a small model carries on with the earlier goal. 0 = no limit.
+	goalStart int
+}
+
+func isShellIOBlock(block *HistoryBuffer) bool {
+	return (block.Type == historyTypeShellInput || block.Type == historyTypeShellOutput) &&
+		block.FunctionName == "" && block.ToolType == ""
+}
+
 func getHistoryBlocksByTokens(
 	history *ShellHistory,
 	encoder *tiktoken.Tiktoken,
 	maxHistoryBlockTokens,
 	maxTokens,
 	tokensPerMessage int,
+	window historyWindow,
 ) ([]util.HistoryBlock, int) {
 
 	blocks := []util.HistoryBlock{}
 	usedTokens := 0
+	// rejected blocks are kept only while they are the newest ones, i.e. the
+	// failure the model is retrying right now
+	inTrailingRejected := true
 
-	history.IterateBlocks(func(block *HistoryBuffer) bool {
+	history.IterateBlocksFrom(window.minIndex, func(index int, block *HistoryBuffer) bool {
+		if index < window.goalStart && !isShellIOBlock(block) {
+			return true
+		}
+		if block.Rejected {
+			if !inTrailingRejected {
+				return true
+			}
+		} else {
+			inTrailingRejected = false
+		}
 		if block.Content.Size() == 0 && block.FunctionName == "" && block.ToolType == "" && block.ShellCall == nil && block.ShellCallOutput == nil {
 			// empty block, skip
 			return true
@@ -2922,6 +3179,9 @@ func CompletionRoutine(
 	// handle any completion errors
 	if err != nil {
 		errStr := fmt.Sprintf("Error prompting LLM: %s\n", err)
+		if isServerUnreachableError(err.Error()) {
+			errStr += "The LLM server is not reachable. Start it, or restart butterfish to use another endpoint.\n"
+		}
 		errorDisplayed := false
 
 		log.Printf("%s", errStr)
@@ -3131,6 +3391,15 @@ func (this *ShellState) getPromptEncoder() *tiktoken.Tiktoken {
 	return this.PromptEncoder
 }
 
+// autosuggestClient is the client for autosuggest requests, which may point
+// at a different (smaller, faster) server than the main prompts.
+func (this *ShellState) autosuggestClient() LLM {
+	if this.Butterfish.AutosuggestLLMClient != nil {
+		return this.Butterfish.AutosuggestLLMClient
+	}
+	return this.Butterfish.LLMClient
+}
+
 // rewrite this for autosuggest
 func (this *ShellState) RequestAutosuggest(delay time.Duration, command string) {
 	if !this.AutosuggestEnabled {
@@ -3177,7 +3446,7 @@ func (this *ShellState) RequestAutosuggest(delay time.Duration, command string) 
 		delay,
 		command,
 		suggestPrompt,
-		this.Butterfish.LLMClient,
+		this.autosuggestClient(),
 		this.Butterfish.Config.ShellAutosuggestModel,
 		this.Butterfish.Config.ServiceTier,
 		this.Butterfish.Config.Verbose > 1,
@@ -3217,7 +3486,7 @@ func RequestCancelableAutosuggest(
 	var err error
 
 	historyBlocks, _ := getHistoryBlocksByTokens(history, encoder,
-		maxHistoryBlockTokens, totalTokens-reserveForAnswer, 4)
+		maxHistoryBlockTokens, totalTokens-reserveForAnswer, 4, historyWindow{})
 
 	historyStr := HistoryBlocksToString(historyBlocks)
 	var prmpt string
@@ -3259,6 +3528,13 @@ func RequestCancelableAutosuggest(
 		if suggestion != response.Completion {
 			log.Printf("Autosuggest discarded: response was only reasoning text")
 		}
+		return
+	}
+	// On a fresh line the model tends to re-suggest the command that was just
+	// run (e.g. one Action Mode staged); accepting it runs it a second time.
+	if currCommand == "" && history != nil &&
+		strings.TrimSpace(suggestion) == strings.TrimSpace(sanitizeTTYString(history.LastShellInput())) {
+		log.Printf("Autosuggest discarded: same as the last command run")
 		return
 	}
 

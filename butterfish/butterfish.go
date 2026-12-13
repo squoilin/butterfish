@@ -44,10 +44,13 @@ type ButterfishConfig struct {
 
 	// OpenAI private token, should start with "sk-".
 	// Found at https://platform.openai.com/account/api-keys
-	OpenAIToken  string
-	BaseURL      string
-	ServiceTier  string        // Responses API service tier, e.g. priority for fast mode
-	TokenTimeout time.Duration // how long to wait for a token before timing out
+	OpenAIToken string
+	BaseURL     string
+	// Optional separate endpoint for autosuggest, e.g. a small fast local model
+	// served by another server. Empty means BaseURL.
+	AutosuggestBaseURL string
+	ServiceTier        string        // Responses API service tier, e.g. priority for fast mode
+	TokenTimeout       time.Duration // how long to wait for a token before timing out
 
 	// LLM API communication client that implements the LLM interface
 	LLMClient LLM
@@ -88,6 +91,11 @@ type ButterfishConfig struct {
 	ShellMaxHistoryBlockTokens int
 	// Maximum tokens for the response, reserved when calculating history and passed as max_tokens during inference
 	ShellMaxResponseTokens int
+	// Timeout for each Agent Mode / Action Mode LLM request (0 = 60s)
+	ShellLLMTimeout time.Duration
+	// History blocks from before an Agent/Action Mode goal sent with it;
+	// -1 sends the whole history
+	ShellAgentHistoryBlocks int
 
 	// Model and max tokens to use when executing the `gencmd` command
 	GencmdModel     string
@@ -141,6 +149,9 @@ type ButterfishCtx struct {
 	PromptLibrary PromptLibrary
 	// GPT client
 	LLMClient LLM
+	// client for autosuggest requests; the same as LLMClient unless
+	// Config.AutosuggestBaseURL points at another server
+	AutosuggestLLMClient LLM
 	// landing space for generated commands
 	CommandRegister string
 }
@@ -202,10 +213,13 @@ func MakeButterfishConfig() *ButterfishConfig {
 		ServiceTier:           DefaultServiceTier,
 		ShellReasoningEffort:  DefaultReasoningEffort,
 		ShellAutosuggestModel: DefaultAutosuggestModel,
-		GencmdModel:           BestCompletionModel,
-		GencmdMaxTokens:       512,
-		ExeccheckModel:        BestCompletionModel,
-		ExeccheckMaxTokens:    512,
+		ShellLLMTimeout:       defaultLLMRequestTimeout,
+		// keep in sync with the --agent-history-blocks default in cmd/butterfish
+		ShellAgentHistoryBlocks: 6,
+		GencmdModel:             BestCompletionModel,
+		GencmdMaxTokens:         512,
+		ExeccheckModel:          BestCompletionModel,
+		ExeccheckMaxTokens:      512,
 	}
 }
 
@@ -441,14 +455,27 @@ func NewButterfish(ctx context.Context, config *ButterfishConfig) (*ButterfishCt
 	ctx, cancel := context.WithCancel(ctx)
 
 	butterfishCtx := &ButterfishCtx{
-		Ctx:           ctx,
-		Cancel:        cancel,
-		PromptLibrary: promptLibrary,
-		InConsoleMode: false,
-		Config:        config,
-		LLMClient:     llmClient,
-		Out:           os.Stdout,
+		Ctx:                  ctx,
+		Cancel:               cancel,
+		PromptLibrary:        promptLibrary,
+		InConsoleMode:        false,
+		Config:               config,
+		LLMClient:            llmClient,
+		AutosuggestLLMClient: initAutosuggestLLM(config, llmClient),
+		Out:                  os.Stdout,
 	}
 
 	return butterfishCtx, nil
+}
+
+// initAutosuggestLLM returns a separate client when autosuggest should use
+// another endpoint than the main prompts, otherwise the main client.
+func initAutosuggestLLM(config *ButterfishConfig, mainClient LLM) LLM {
+	autosuggestURL := normalizeBaseURL(config.AutosuggestBaseURL)
+	if autosuggestURL == "" || autosuggestURL == normalizeBaseURL(config.BaseURL) ||
+		config.OpenAIToken == "" {
+		return mainClient
+	}
+	log.Printf("Autosuggest uses a separate endpoint: %s", autosuggestURL)
+	return NewOpenAIClient(config.OpenAIToken, autosuggestURL)
 }

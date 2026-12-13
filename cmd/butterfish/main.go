@@ -88,6 +88,9 @@ type CliConfig struct {
 		ReasoningEffort           string `short:"r" default:"high" help:"Reasoning effort for shell prompting, Agent Mode, and Action Mode. Autosuggest uses its own low-latency reasoning setting and this is automatically disabled for models that don't support reasoning."`
 		AutosuggestDisabled       bool   `short:"A" default:"false" help:"Disable autosuggest."`
 		AutosuggestModel          string `short:"a" default:"gpt-5.4-mini" help:"Model for autosuggest"`
+		AutosuggestBaseURL        string `help:"Base URL for autosuggest requests, if different from --base-url (e.g. a small fast local model on another server). Defaults to --base-url."`
+		LLMTimeout                int    `default:"60000" help:"Timeout for each Agent Mode and Action Mode LLM request. Raise it for slow local models. In milliseconds."`
+		AgentHistoryBlocks        int    `default:"6" help:"Number of history blocks from just before an Agent Mode or Action Mode goal that are sent with it; only plain shell commands and their output (e.g. the last command and its output), never earlier goals, model replies or tool calls. -1 sends the whole history."`
 		AutosuggestTimeout        int    `short:"t" default:"500" help:"Delay after typing before autosuggest (lower values trigger more calls and are more expensive). In milliseconds."`
 		NewlineAutosuggestTimeout int    `short:"T" default:"3500" help:"Timeout for autosuggest on a fresh line, i.e. before a command has started. Negative values disable. In milliseconds."`
 		NoCommandPrompt           bool   `short:"p" default:"false" help:"Don't change command prompt (shell PS1 variable). If not set, an emoji will be added to the prompt as a reminder you're in Shell Mode."`
@@ -236,6 +239,9 @@ func main() {
 		config.ShellReasoningEffort = strings.TrimSpace(cli.Shell.ReasoningEffort)
 		config.ShellAutosuggestEnabled = !cli.Shell.AutosuggestDisabled
 		config.ShellAutosuggestModel = cli.Shell.AutosuggestModel
+		config.AutosuggestBaseURL = strings.TrimSpace(cli.Shell.AutosuggestBaseURL)
+		config.ShellLLMTimeout = time.Duration(cli.Shell.LLMTimeout) * time.Millisecond
+		config.ShellAgentHistoryBlocks = cli.Shell.AgentHistoryBlocks
 		config.ShellAutosuggestTimeout = time.Duration(cli.Shell.AutosuggestTimeout) * time.Millisecond
 		config.ShellNewlineAutosuggestTimeout = time.Duration(cli.Shell.NewlineAutosuggestTimeout) * time.Millisecond
 		config.ColorDark = !cli.LightColor
