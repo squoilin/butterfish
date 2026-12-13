@@ -249,6 +249,28 @@ func roleForHistoryBlock(block *util.HistoryBlock) responses.EasyInputMessageRol
 	}
 }
 
+// historyMessageInputItem builds a history message input item. Assistant
+// turns are sent as typed output messages
+// ({"type":"message","role":"assistant","content":[{"type":"output_text",...}]})
+// rather than as bare EasyInputMessages ({"role":"assistant","content":"..."}).
+// The OpenAI API accepts both, but OpenAI-compatible servers such as
+// llama.cpp's llama-server reject the bare assistant form with
+// 400 "Cannot determine type of 'item'", which broke every prompt after the
+// first one in a shell session.
+func historyMessageInputItem(content string, role responses.EasyInputMessageRole) responses.ResponseInputItemUnionParam {
+	if role == responses.EasyInputMessageRoleAssistant {
+		// id and status are omitzero: leaving them empty omits them from the JSON.
+		return responses.ResponseInputItemParamOfOutputMessage(
+			[]responses.ResponseOutputMessageContentUnionParam{{
+				OfOutputText: &responses.ResponseOutputTextParam{Text: content},
+			}},
+			"",
+			"",
+		)
+	}
+	return responses.ResponseInputItemParamOfMessage(content, role)
+}
+
 func buildInputItems(request *util.CompletionRequest) responses.ResponseInputParam {
 	items := responses.ResponseInputParam{}
 	seenFunctionCalls := map[string]bool{}
@@ -370,7 +392,7 @@ func buildInputItems(request *util.CompletionRequest) responses.ResponseInputPar
 		if block.Content == "" {
 			continue
 		}
-		items = append(items, responses.ResponseInputItemParamOfMessage(
+		items = append(items, historyMessageInputItem(
 			block.Content,
 			roleForHistoryBlock(&block),
 		))
@@ -453,6 +475,22 @@ func formatInputItemBox(item responses.ResponseInputItemUnionParam, index int) L
 			Title:   fmt.Sprintf("%s: message(%s)", titlePrefix, role),
 			Content: content,
 			Color:   roleColor,
+		}
+	}
+
+	if item.OfOutputMessage != nil {
+		content := ""
+		for _, part := range item.OfOutputMessage.Content {
+			if part.OfOutputText != nil {
+				content += part.OfOutputText.Text
+			} else if part.OfRefusal != nil {
+				content += part.OfRefusal.Refusal
+			}
+		}
+		return LoggingBox{
+			Title:   fmt.Sprintf("%s: message(assistant)", titlePrefix),
+			Content: content,
+			Color:   3,
 		}
 	}
 

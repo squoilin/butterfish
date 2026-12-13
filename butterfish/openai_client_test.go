@@ -47,6 +47,61 @@ func TestBuildInputItemsUsesFunctionNameFallbackForFunctionOutput(t *testing.T) 
 	}
 }
 
+// llama.cpp's llama-server rejects {"role":"assistant","content":"..."} with
+// 400 "Cannot determine type of 'item'"; assistant history must be a typed
+// output message with output_text content.
+func TestBuildInputItemsSendsAssistantHistoryAsTypedOutputMessage(t *testing.T) {
+	req := &util.CompletionRequest{
+		Model: "lfm3-1.7b",
+		HistoryBlocks: []util.HistoryBlock{
+			{Type: historyTypePrompt, Content: "Hello"},
+			{Type: historyTypeLLMOutput, Content: "Hi! How can I help you today?"},
+		},
+		Prompt: "Can you tell me if the local hardware is good?",
+	}
+
+	items := buildInputItems(req)
+	if len(items) != 3 {
+		t.Fatalf("expected three input items, got %d", len(items))
+	}
+
+	raw, err := json.Marshal(items)
+	if err != nil {
+		t.Fatalf("marshal input items: %v", err)
+	}
+	var decoded []map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal input items: %v", err)
+	}
+
+	if decoded[0]["role"] != "user" || decoded[0]["content"] != "Hello" {
+		t.Fatalf("expected first item to be a plain user message, got %s", raw)
+	}
+
+	assistant := decoded[1]
+	if assistant["type"] != "message" || assistant["role"] != "assistant" {
+		t.Fatalf("expected assistant item with type=message, got %v", assistant)
+	}
+	if _, ok := assistant["id"]; ok {
+		t.Fatalf("expected no id on assistant history item, got %v", assistant)
+	}
+	if _, ok := assistant["status"]; ok {
+		t.Fatalf("expected no status on assistant history item, got %v", assistant)
+	}
+	content, ok := assistant["content"].([]any)
+	if !ok || len(content) != 1 {
+		t.Fatalf("expected assistant content array with one part, got %v", assistant["content"])
+	}
+	part, _ := content[0].(map[string]any)
+	if part["type"] != "output_text" || part["text"] != "Hi! How can I help you today?" {
+		t.Fatalf("expected output_text part, got %v", part)
+	}
+
+	if decoded[2]["role"] != "user" || decoded[2]["content"] != req.Prompt {
+		t.Fatalf("expected final item to be the user prompt, got %v", decoded[2])
+	}
+}
+
 func TestBuildInputItemsTruncatesShellCallOutput(t *testing.T) {
 	req := &util.CompletionRequest{
 		Model: "gpt-5.5",
