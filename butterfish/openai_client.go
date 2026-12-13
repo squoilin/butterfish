@@ -107,6 +107,17 @@ func isReasoningUnsupportedError(err error) bool {
 
 	var apiErr *openai.Error
 	if errors.As(err, &apiErr) {
+		// OpenAI-compatible servers can reject the effort from inside the chat
+		// template, e.g. llama.cpp serving Qwen with reasoning off returns
+		// 500 "Conflicting thinking settings: enable_thinking=false with
+		// reasoning_effort=high". Omitting the reasoning parameter works.
+		if apiErr.StatusCode >= 400 {
+			msgLower := strings.ToLower(apiErr.Message)
+			if strings.Contains(msgLower, "reasoning_effort") &&
+				strings.Contains(msgLower, "conflicting") {
+				return true
+			}
+		}
 		if apiErr.StatusCode == 400 {
 			paramLower := strings.ToLower(apiErr.Param)
 			if strings.Contains(paramLower, "reasoning") {

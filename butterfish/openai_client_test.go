@@ -423,6 +423,29 @@ func TestIsReasoningUnsupportedError(t *testing.T) {
 	}
 }
 
+func TestIsReasoningUnsupportedErrorForChatTemplateConflict(t *testing.T) {
+	// llama.cpp serving a Qwen model with --reasoning off
+	apiErr := &openai.Error{
+		StatusCode: 500,
+		Message: "\n------------\nWhile executing CallExpression at line 111, column 28 in source:\n" +
+			"...\nError: Jinja Exception: Conflicting thinking settings: " +
+			"enable_thinking=false with reasoning_effort=high.",
+	}
+	if !isReasoningUnsupportedError(apiErr) {
+		t.Fatalf("expected chat template reasoning conflict to be detected")
+	}
+}
+
+func TestIsReasoningUnsupportedErrorFalseForUnrelatedServerErrors(t *testing.T) {
+	apiErr := &openai.Error{
+		StatusCode: 500,
+		Message:    "Conflicting tool definitions",
+	}
+	if isReasoningUnsupportedError(apiErr) {
+		t.Fatalf("did not expect unrelated 500 error to be detected as reasoning unsupported")
+	}
+}
+
 func TestIsReasoningUnsupportedErrorFalseForUnrelatedErrors(t *testing.T) {
 	apiErr := &openai.Error{
 		StatusCode: 400,
