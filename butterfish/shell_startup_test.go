@@ -14,7 +14,7 @@ func TestClearStartupShellOutputWaitsForPromptSuffix(t *testing.T) {
 	})
 
 	go func() {
-		prompt, sawPrompt := clearStartupShellOutput(ch, time.Second, ps1FullRegex, EMOJI_DEFAULT)
+		prompt, sawPrompt, _ := clearStartupShellOutput(ch, time.Second, ps1FullRegex, EMOJI_DEFAULT)
 		done <- struct {
 			prompt    string
 			sawPrompt bool
@@ -57,7 +57,7 @@ func TestClearStartupShellOutputTimesOutWithoutPromptSuffix(t *testing.T) {
 	})
 
 	go func() {
-		prompt, sawPrompt := clearStartupShellOutput(ch, 20*time.Millisecond, ps1FullRegex, EMOJI_DEFAULT)
+		prompt, sawPrompt, _ := clearStartupShellOutput(ch, 20*time.Millisecond, ps1FullRegex, EMOJI_DEFAULT)
 		done <- struct {
 			prompt    string
 			sawPrompt bool
@@ -87,7 +87,7 @@ func TestClearStartupShellOutputHandlesSplitPromptSuffix(t *testing.T) {
 	})
 
 	go func() {
-		prompt, sawPrompt := clearStartupShellOutput(ch, time.Second, ps1FullRegex, EMOJI_DEFAULT)
+		prompt, sawPrompt, _ := clearStartupShellOutput(ch, time.Second, ps1FullRegex, EMOJI_DEFAULT)
 		done <- struct {
 			prompt    string
 			sawPrompt bool
@@ -107,5 +107,17 @@ func TestClearStartupShellOutputHandlesSplitPromptSuffix(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("startup drain did not return after split prompt suffix")
+	}
+}
+
+// The raw startup output is returned so the caller can see readline's
+// bracketed-paste switch, which only appears in this consumed output.
+func TestClearStartupShellOutputReturnsRawOutput(t *testing.T) {
+	ch := make(chan *byteMsg, 2)
+	ch <- &byteMsg{Data: []byte("\x1b[?2004h")}
+	ch <- &byteMsg{Data: []byte(PROMPT_PREFIX + "~ $ " + EMOJI_DEFAULT + " 0" + PROMPT_SUFFIX + " ")}
+	_, sawPrompt, raw := clearStartupShellOutput(ch, time.Second, ps1FullRegex, EMOJI_DEFAULT)
+	if !sawPrompt || !strings.Contains(string(raw), bracketedPasteOn) {
+		t.Fatalf("expected the prompt and the raw output with %q, got saw=%v raw=%q", bracketedPasteOn, sawPrompt, raw)
 	}
 }

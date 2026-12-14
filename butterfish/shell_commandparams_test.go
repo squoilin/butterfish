@@ -30,14 +30,32 @@ func TestParseCommandParams(t *testing.T) {
 	}
 }
 
-// A decoded newline typed into the shell would run the first line without
-// confirmation (seen with LFM3: {"cmd":"<parameter=cmd>\nls -la"}).
-func TestParseCommandParamsRejectsEmbeddedControlCharacters(t *testing.T) {
+// Multi-line commands are legitimate (qwen4 writing a systemd unit with a
+// heredoc was rejected three times by the old single-line rule); they are
+// staged as a bracketed paste, see writeCommandToChild.
+func TestParseCommandParamsAllowsMultiLineCommands(t *testing.T) {
+	heredoc := "cat > ~/.config/systemd/user/qwen4.service << 'EOF'\n[Unit]\nDescription=Qwen4\n\n[Install]\nWantedBy=default.target\nEOF"
+	params := `{"cmd":"cat > ~/.config/systemd/user/qwen4.service << 'EOF'\n[Unit]\nDescription=Qwen4\n\n[Install]\nWantedBy=default.target\nEOF\n"}`
+	got, err := parseCommandParams(params)
+	if err != nil || got != heredoc {
+		t.Fatalf("expected the heredoc to be accepted unchanged, got %q, %v", got, err)
+	}
+	got, err = parseCommandParams(`{"cmd":"cd /tmp\r\nls"}`)
+	if err != nil || got != "cd /tmp\nls" {
+		t.Fatalf("expected CRLF to be normalized, got %q, %v", got, err)
+	}
+}
+
+// Prose with tool-call markup in cmd (seen with LFM3:
+// {"cmd":"\n\n\n</invoke>\n\nI'll run lsusb.</think><tool_call>..."}) and
+// control characters that act as keystrokes are rejected.
+func TestParseCommandParamsRejectsMarkupAndControlCharacters(t *testing.T) {
 	for _, params := range []string{
 		`{"cmd":"<parameter=cmd>\nls -la"}`,
-		`{"cmd":"ls\r\nrm -rf build"}`,
+		`{"cmd":"\n\n\n</invoke>\n\nI'll run lsusb.</think><tool_call>"}`,
 		`{"cmd":"ls\tfoo"}`,
 		`{"cmd":"echo \u0003"}`,
+		`{"cmd":"ls\rrm -rf build"}`,
 		`{"cmd":"  \n "}`,
 	} {
 		if cmd, err := parseCommandParams(params); err == nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -596,6 +597,8 @@ type ShellState struct {
 	specialModeHintsShown map[string]bool
 	// a proposed command is waiting for Enter and the user typed nothing yet
 	stagedCommandUntouched bool
+	// the shell turned on bracketed paste (seen in its output)
+	childBracketedPaste bool
 	// Unusable command calls in a row in the current Agent/Action Mode goal
 	RejectedCommandCount          int
 	ActiveFunction                string
@@ -757,11 +760,40 @@ func (this *ShellState) startAgentShellCommand(
 
 	this.breakParentLineBeforeAgentShellCommand(output)
 	this.writeChild([]byte("\n"))
-	this.writeChild([]byte(command))
+	this.writeCommandToChild(command, submit)
+	this.stagedCommandUntouched = !submit
+}
+
+const bracketedPasteStart = "\x1b[200~"
+const bracketedPasteEnd = "\x1b[201~"
+
+// sent by readline at each prompt when bracketed paste is enabled
+const bracketedPasteOn = "\x1b[?2004h"
+
+// writeCommandToChild types a proposed command into the shell, followed by
+// Enter if submit. A multi-line command is sent as a bracketed paste when the
+// shell supports it, so its newlines are inserted into the command line
+// instead of acting as Enter: nothing runs before the user confirms, and the
+// whole command (e.g. a heredoc) runs as one input on Enter.
+func (this *ShellState) writeCommandToChild(command string, submit bool) {
+	if strings.Contains(command, "\n") && this.childBracketedPaste {
+		this.writeChild([]byte(bracketedPasteStart + command + bracketedPasteEnd))
+	} else {
+		this.writeChild([]byte(command))
+	}
 	if submit {
 		this.writeChild([]byte("\n"))
 	}
-	this.stagedCommandUntouched = !submit
+}
+
+// multiLineCommandError reports a multi-line command that cannot be staged
+// for review: without bracketed paste, its first lines would run as soon as
+// they are typed. Commands that run without confirmation are not affected.
+func (this *ShellState) multiLineCommandError(command string) error {
+	if !strings.Contains(command, "\n") || this.SpecialModeUnsafe || this.childBracketedPaste {
+		return nil
+	}
+	return errors.New("this shell cannot stage a multi-line command for review; send a single line (to write a file: printf '%s\\n' 'line 1' 'line 2' > file)")
 }
 
 // newRequestOverStagedCommand handles a "!" or "@" typed as the first key
@@ -1018,21 +1050,24 @@ func startupPromptFromShellOutput(data []byte, regex *regexp.Regexp, currIcon st
 	return cleaned
 }
 
-func clearStartupShellOutput(r <-chan *byteMsg, timeout time.Duration, regex *regexp.Regexp, currIcon string) (string, bool) {
+// clearStartupShellOutput consumes the shell's startup output up to the first
+// Butterfish prompt. It returns the prompt to display, whether it was seen,
+// and the raw output consumed (e.g. to detect terminal modes the shell set).
+func clearStartupShellOutput(r <-chan *byteMsg, timeout time.Duration, regex *regexp.Regexp, currIcon string) (string, bool, []byte) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	var output bytes.Buffer
 	for {
 		select {
 		case <-timer.C:
-			return "", false
+			return "", false, output.Bytes()
 		case msg, ok := <-r:
 			if !ok || msg == nil {
-				return "", false
+				return "", false, output.Bytes()
 			}
 			output.Write(msg.Data)
 			if bytes.Contains(output.Bytes(), []byte(PROMPT_SUFFIX)) {
-				return startupPromptFromShellOutput(output.Bytes(), regex, currIcon), true
+				return startupPromptFromShellOutput(output.Bytes(), regex, currIcon), true, output.Bytes()
 			}
 		}
 	}
@@ -1323,9 +1358,20 @@ func (this *ButterfishCtx) ShellMultiplexer(
 		startupRegex = ps1Regex
 		startupIcon = ""
 	}
-	startupPrompt, sawStartupPrompt := clearStartupShellOutput(childOutReader, 2*time.Second, startupRegex, startupIcon)
+	startupPrompt, sawStartupPrompt, startupOutput := clearStartupShellOutput(childOutReader, 2*time.Second, startupRegex, startupIcon)
 	if sawStartupPrompt && startupPrompt != "" {
 		_, _ = parentOut.Write([]byte(startupPrompt))
+	}
+	// readline turns bracketed paste on with the first prompt, in the output
+	// consumed above: record it (multi-line commands can then be staged from
+	// the start) and pass the mode on to the terminal, which would otherwise
+	// paste multi-line text unbracketed at the first prompt
+	if bytes.Contains(startupOutput, []byte(bracketedPasteOn)) {
+		shellState.childBracketedPaste = true
+		log.Printf("Shell supports bracketed paste")
+		if !strings.Contains(startupPrompt, bracketedPasteOn) {
+			_, _ = parentOut.Write([]byte(bracketedPasteOn))
+		}
 	}
 
 	// start
@@ -1386,7 +1432,7 @@ var commandRegex = regexp.MustCompile("^\\s*\\{\\s*\"cmd\"\\s*:\\s*\"(.*)\"\\s*\
 func parseCommandParams(params string) (string, error) {
 	var commandParams CommandParams
 	if err := json.Unmarshal([]byte(params), &commandParams); err == nil && commandParams.Cmd != "" {
-		return checkCommandIsSingleLine(commandParams.Cmd)
+		return checkCommand(commandParams.Cmd)
 	}
 
 	// get cmd value using commandRegex
@@ -1406,22 +1452,42 @@ func parseCommandParams(params string) (string, error) {
 		log.Printf("Uneven number of single quotes in command: %s", cmd)
 	}
 
-	return checkCommandIsSingleLine(cmd)
+	return checkCommand(cmd)
 }
 
-// The command is typed into the shell and waits for the user to press Enter
-// (unless unsafe mode). A decoded newline, CR, tab or other control character
-// would act as a keystroke: a newline runs the text before it without
-// confirmation. Surrounding whitespace is trimmed; anything else is returned
-// to the model as an error so it retries with a single-line command.
-func checkCommandIsSingleLine(cmd string) (string, error) {
+// Chat-template tool-call markup. Small models sometimes put their reasoning
+// and a second, textual tool call inside the cmd argument; none of these
+// appear in a real shell command.
+var toolCallMarkup = []string{
+	"<tool_call>", "</tool_call>", "<function=", "</function>",
+	"<parameter=", "</parameter>", "<invoke", "</invoke>",
+	"<think>", "</think>", "<|",
+}
+
+// checkCommand validates a command proposed by the model before it is typed
+// into the shell. Multi-line commands (e.g. a heredoc writing a file) are
+// allowed: in confirm modes they are staged as a bracketed paste so their
+// newlines don't act as Enter (see writeCommandToChild). Other control
+// characters would act as keystrokes (a tab triggers completion), and
+// tool-call markup means the model put prose in cmd; both are returned to
+// the model as an error so it retries.
+func checkCommand(cmd string) (string, error) {
+	cmd = strings.ReplaceAll(cmd, "\r\n", "\n")
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
-		return "", fmt.Errorf("The cmd value is empty")
+		return "", fmt.Errorf("the cmd value is empty")
+	}
+	for _, marker := range toolCallMarkup {
+		if strings.Contains(cmd, marker) {
+			return "", fmt.Errorf("the cmd value contains tool-call markup (%s); put only the shell command in cmd", marker)
+		}
 	}
 	for _, r := range cmd {
+		if r == '\n' {
+			continue
+		}
 		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("The cmd value must be a single line without control characters (found %q); join multiple commands with && or ;", r)
+			return "", fmt.Errorf("the cmd value contains the control character %q; use spaces instead of tabs, or printf escapes", r)
 		}
 	}
 	return cmd, nil
@@ -1601,6 +1667,13 @@ func (this *ShellState) Mux() {
 
 			if this.Butterfish.Config.Verbose > 2 {
 				log.Printf("Child out: %x", string(childOutMsg.Data))
+			}
+
+			// readline (bash >= 5.1, zsh, fish) turns on bracketed paste at each
+			// prompt; once seen, multi-line commands can be staged safely
+			if !this.childBracketedPaste && bytes.Contains(childOutMsg.Data, []byte(bracketedPasteOn)) {
+				this.childBracketedPaste = true
+				log.Printf("Shell supports bracketed paste")
 			}
 
 			// When an interactive child (e.g. neovim) is active, bypass costly prompt
@@ -2483,6 +2556,9 @@ func (this *ShellState) AgentModeFunction(output *util.CompletionResponse) {
 		}
 		log.Printf("Agent mode command: %s", output.FunctionParameters)
 		cmd, err := parseCommandParams(output.FunctionParameters)
+		if err == nil {
+			err = this.multiLineCommandError(cmd)
+		}
 		if err != nil {
 			this.rejectCommandCall(err, this.AgentModeFunctionResponse)
 			return
@@ -2554,6 +2630,9 @@ func (this *ShellState) ActionModeFunction(output *util.CompletionResponse) {
 		this.SpecialModeBuffer = ""
 		this.PromptSuffixCounter = 0
 		cmd, err := parseCommandParams(output.FunctionParameters)
+		if err == nil {
+			err = this.multiLineCommandError(cmd)
+		}
 		if err != nil {
 			this.rejectCommandCall(err, this.ActionModeFunctionResponse)
 			return
@@ -2571,10 +2650,7 @@ func (this *ShellState) ActionModeFunction(output *util.CompletionResponse) {
 			this.setState(stateShell)
 			this.stagedCommandUntouched = true
 		}
-		fmt.Fprintf(this.ChildIn, "%s", cmd)
-		if this.SpecialModeUnsafe {
-			fmt.Fprintf(this.ChildIn, "\n")
-		}
+		this.writeCommandToChild(cmd, this.SpecialModeUnsafe)
 
 	case "decline":
 		log.Printf("Action mode decline: %s", output.FunctionParameters)

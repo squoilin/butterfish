@@ -337,3 +337,48 @@ func TestEditingStagedCommandStillReachesShell(t *testing.T) {
 		t.Fatalf("expected edits forwarded and mode kept, got child=%q special=%v", child.String(), state.SpecialMode)
 	}
 }
+
+func TestWriteCommandToChildUsesBracketedPasteForMultiLine(t *testing.T) {
+	heredoc := "cat > f << 'EOF'\na\nEOF"
+	cases := []struct {
+		name    string
+		paste   bool
+		command string
+		submit  bool
+		want    string
+	}{
+		{"single line staged", true, "ls -la", false, "ls -la"},
+		{"multi-line staged as paste, no Enter", true, heredoc, false, "\x1b[200~" + heredoc + "\x1b[201~"},
+		{"multi-line auto-run as paste + Enter", true, heredoc, true, "\x1b[200~" + heredoc + "\x1b[201~\n"},
+		{"no paste support, auto-run typed raw", false, heredoc, true, heredoc + "\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			child := &bytes.Buffer{}
+			state := &ShellState{ChildIn: child, childBracketedPaste: tc.paste}
+			state.writeCommandToChild(tc.command, tc.submit)
+			if child.String() != tc.want {
+				t.Fatalf("got %q, want %q", child.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestMultiLineCommandNeedsPasteOnlyWhenConfirming(t *testing.T) {
+	state := &ShellState{}
+	if err := state.multiLineCommandError("ls -la"); err != nil {
+		t.Fatalf("single line should pass: %v", err)
+	}
+	if err := state.multiLineCommandError("a\nb"); err == nil || !strings.Contains(err.Error(), "printf") {
+		t.Fatalf("expected a multi-line command to be refused without paste support, with a printf hint, got %v", err)
+	}
+	state.childBracketedPaste = true
+	if err := state.multiLineCommandError("a\nb"); err != nil {
+		t.Fatalf("expected paste support to allow it: %v", err)
+	}
+	state.childBracketedPaste = false
+	state.SpecialModeUnsafe = true
+	if err := state.multiLineCommandError("a\nb"); err != nil {
+		t.Fatalf("expected auto-run mode to allow it: %v", err)
+	}
+}
