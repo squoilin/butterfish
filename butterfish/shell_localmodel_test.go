@@ -382,3 +382,138 @@ func TestMultiLineCommandNeedsPasteOnlyWhenConfirming(t *testing.T) {
 		t.Fatalf("expected auto-run mode to allow it: %v", err)
 	}
 }
+
+func TestParsePS1DiscountsReadlineRedraw(t *testing.T) {
+	prompt := PROMPT_PREFIX + "~$ " + EMOJI_DEFAULT + " 0" + PROMPT_SUFFIX + " "
+	newState := func() *ShellState {
+		return &ShellState{Butterfish: &ButterfishCtx{Config: &ButterfishConfig{}}}
+	}
+
+	// bash 5.3 prints the prompt, then "\r" and the prompt again
+	state := newState()
+	_, n, cleaned := state.ParsePS1("out\r\n" + prompt + "\r" + prompt)
+	if n != 1 {
+		t.Fatalf("expected a redrawn prompt to count once, got %d", n)
+	}
+	if want := "out\r\n~$ " + EMOJI_DEFAULT + " "; cleaned != want {
+		t.Fatalf("expected the prompt once in %q, got %q", want, cleaned)
+	}
+
+	// the same split across reads, at every position
+	data := "out\r\n" + prompt + "\r" + prompt
+	for cut := 1; cut < len(data); cut++ {
+		state = newState()
+		_, a, _ := state.ParsePS1(data[:cut])
+		_, b, _ := state.ParsePS1(data[cut:])
+		if a+b != 1 {
+			t.Fatalf("cut at %d: expected 1 prompt in total, got %d+%d", cut, a, b)
+		}
+	}
+
+	// two real prompts (Enter on an empty line) still count twice, also split
+	two := prompt + "\r\n" + prompt
+	for cut := 1; cut < len(two); cut++ {
+		state = newState()
+		_, a, _ := state.ParsePS1(two[:cut])
+		_, b, _ := state.ParsePS1(two[cut:])
+		if a+b != 2 {
+			t.Fatalf("cut at %d: expected 2 prompts, got %d+%d", cut, a, b)
+		}
+	}
+	// the exit status comes from the last prompt
+	state = newState()
+	if status, _, _ := state.ParsePS1(PROMPT_PREFIX + EMOJI_DEFAULT + " 127" + PROMPT_SUFFIX + " "); status != 127 {
+		t.Fatalf("expected status 127, got %d", status)
+	}
+	// zsh's " \r" before a prompt is not a redraw
+	state = newState()
+	if _, n, _ := state.ParsePS1("%" + "   \r \r" + prompt); n != 1 {
+		t.Fatalf("expected 1 prompt after zsh's line clearing, got %d", n)
+	}
+}
+
+func newUserInputTestState(out, child *bytes.Buffer) *ShellState {
+	return &ShellState{
+		Butterfish:              &ButterfishCtx{Config: MakeButterfishConfig()},
+		ParentOut:               out,
+		ChildIn:                 child,
+		PromptAgentAnswerWriter: out,
+		PromptAnswerWriter:      out,
+		Color:                   DarkShellColorScheme,
+		History:                 NewShellHistory(),
+		SpecialMode:             true,
+		SpecialModeType:         specialModeAgent,
+		SpecialModeUnsafe:       true,
+		ActiveFunction:          "user_input",
+		ActiveFunctionCallID:    "call_q",
+		HasRunningChildrenFn:    func() bool { return true },
+	}
+}
+
+func TestUserInputAnswersCallAndWaitsForReply(t *testing.T) {
+	out, child := &bytes.Buffer{}, &bytes.Buffer{}
+	state := newUserInputTestState(out, child)
+	state.History.AddFunctionCall("user_input", `{"question":"Check versions?"}`, "call_q")
+
+	state.AgentModeFunction(&util.CompletionResponse{
+		Completion:         "Here is how.\n\nWould you like more details?",
+		FunctionName:       "user_input",
+		FunctionParameters: `{"question":"Would you like me to check versions?"}`,
+	})
+
+	if !state.isAgentMode() || !state.awaitingUserReply || state.ActiveFunction != "" {
+		t.Fatalf("expected agent mode waiting for a reply with no active function, got mode=%v waiting=%v active=%q",
+			state.isAgentMode(), state.awaitingUserReply, state.ActiveFunction)
+	}
+	var answered bool
+	state.History.IterateBlocks(func(b *HistoryBuffer) bool {
+		if b.Type == historyTypeFunctionOutput && b.ToolCallID == "call_q" && b.Content.String() == userInputCallOutput {
+			answered = true
+		}
+		return true
+	})
+	if !answered {
+		t.Fatal("expected the user_input call to be answered in the history")
+	}
+	text := out.String()
+	if strings.Contains(text, "check versions") {
+		t.Fatalf("the question was already asked in the text and should not be printed again: %q", text)
+	}
+	if !strings.HasPrefix(text, "\n") {
+		t.Fatalf("expected a line break after the streamed text, got %q", text)
+	}
+
+	// a reply starting with a capital letter keeps the goal open
+	state.leaveAgentModeForInput([]byte("Yes"))
+	if !state.isAgentMode() {
+		t.Fatal("a reply should keep agent mode")
+	}
+
+	// a shell command leaves agent mode and reaches the shell
+	state.ParentInput(context.Background(), []byte("sudo bash"))
+	if state.SpecialMode || state.awaitingUserReply {
+		t.Fatal("expected a shell command to leave agent mode")
+	}
+	if child.String() != "sudo bash" {
+		t.Fatalf("expected the command to reach the shell, got %q", child.String())
+	}
+}
+
+func TestUserInputPrintsQuestionNotInText(t *testing.T) {
+	out, child := &bytes.Buffer{}, &bytes.Buffer{}
+	state := newUserInputTestState(out, child)
+	state.AgentModeFunction(&util.CompletionResponse{
+		Completion:         "I found two kernels.\n",
+		FunctionName:       "user_input",
+		FunctionParameters: `{"question":"Which one should I keep?"}`,
+	})
+	if !strings.Contains(out.String(), "Which one should I keep?") {
+		t.Fatalf("expected the question to be printed, got %q", out.String())
+	}
+
+	// "!" for a new goal leaves the waiting goal before the prompt starts
+	state.leaveAgentModeForInput([]byte("!!check gpu"))
+	if state.SpecialMode {
+		t.Fatal("expected a new request to leave the waiting goal")
+	}
+}

@@ -599,6 +599,12 @@ type ShellState struct {
 	stagedCommandUntouched bool
 	// the shell turned on bracketed paste (seen in its output)
 	childBracketedPaste bool
+	// last bytes of child output and the prompt end markers in them, to count
+	// a prompt or a prompt redraw split across reads once (countPrompts)
+	childOutTail           string
+	childOutTailPromptEnds []int
+	// Agent Mode asked the user a question (user_input) and waits for a reply
+	awaitingUserReply bool
 	// Unusable command calls in a row in the current Agent/Action Mode goal
 	RejectedCommandCount          int
 	ActiveFunction                string
@@ -706,6 +712,7 @@ func (this *ShellState) clearSpecialMode() {
 	this.AgentModePromptErrorTries = 0
 	this.RejectedCommandCount = 0
 	this.stagedCommandUntouched = false
+	this.awaitingUserReply = false
 	this.ActiveFunction = ""
 	this.ActiveFunctionCallID = ""
 	this.ActiveShellMaxOutputLength = 0
@@ -1197,7 +1204,92 @@ func (this *ShellState) ParsePS1(data string) (int, int, string) {
 		}
 	}
 
-	return ParsePS1(data, regex, currIcon)
+	lastStatus, prompts := this.countPrompts(data, regex)
+	_, _, cleaned := ParsePS1(dropRedrawnPrompts(data, regex), regex, currIcon)
+	return lastStatus, prompts, cleaned
+}
+
+// dropRedrawnPrompts removes a prompt that readline redraws in the same read
+// (see promptRedrawRegex), up to and including the "\r": the screen looks the
+// same and the history gets the prompt once instead of "prompt prompt".
+func dropRedrawnPrompts(data string, regex *regexp.Regexp) string {
+	if !strings.Contains(data, "\r"+PROMPT_PREFIX) {
+		return data
+	}
+	var out strings.Builder
+	last := 0
+	for _, m := range regex.FindAllStringIndex(data, -1) {
+		redraw := promptRedrawRegex.FindStringIndex(data[m[1]-len(PROMPT_SUFFIX):])
+		if redraw == nil || redraw[0] != 0 {
+			continue // not followed by a redraw
+		}
+		start := strings.LastIndex(data[last:m[0]], PROMPT_PREFIX)
+		if start < 0 {
+			continue // the prompt started in an earlier read
+		}
+		start += last
+		out.WriteString(data[last:start])
+		// keep the redraw, from its PROMPT_PREFIX on
+		last = m[1] - len(PROMPT_SUFFIX) + redraw[1] - len(PROMPT_PREFIX)
+	}
+	out.WriteString(data[last:])
+	return out.String()
+}
+
+// Readline 8.3 (bash 5.3, e.g. Ubuntu 26.04) prints a prompt that has a 4-byte
+// character such as the fish icon before an invisible \[...\] region, then
+// redraws it: "\r" and the whole prompt again, markers included. Counted as
+// two prompts, an Agent Mode command was taken as finished at the empty prompt
+// written before it: its output went to the next command, and the model saw
+// only prompts.
+var promptRedrawRegex = regexp.MustCompile(PROMPT_SUFFIX + " *\r" + PROMPT_PREFIX)
+
+// countPrompts counts the prompt end markers in data, minus the readline
+// redraws of a prompt already counted. The last bytes of the previous read are
+// kept so that a marker or a redraw split across two reads is counted once.
+// The result can be negative for a moment, when a redraw starts in this read
+// and its own end marker arrives in the next one.
+func (this *ShellState) countPrompts(data string, regex *regexp.Regexp) (int, int) {
+	const tailLen = 64
+	joined := this.childOutTail + data
+	off := len(this.childOutTail)
+
+	// ends of the prompt markers counted so far, as positions in joined
+	ends := map[int]bool{}
+	for _, end := range this.childOutTailPromptEnds {
+		ends[end] = true
+	}
+	lastStatus, prompts := 0, 0
+	for _, m := range regex.FindAllStringSubmatchIndex(joined, -1) {
+		if m[1] <= off {
+			continue // counted with an earlier read
+		}
+		ends[m[1]] = true
+		prompts++
+		status, err := strconv.Atoi(joined[m[2]:m[3]])
+		if err != nil {
+			log.Printf("Error parsing PS1 match: %s", err)
+		}
+		lastStatus = status
+	}
+	for _, m := range promptRedrawRegex.FindAllStringIndex(joined, -1) {
+		if m[1] > off && ends[m[0]+len(PROMPT_SUFFIX)] {
+			prompts--
+		}
+	}
+
+	cut := 0
+	if len(joined) > tailLen {
+		cut = len(joined) - tailLen
+	}
+	this.childOutTail = joined[cut:]
+	this.childOutTailPromptEnds = this.childOutTailPromptEnds[:0]
+	for end := range ends {
+		if end-len(PROMPT_SUFFIX) >= cut {
+			this.childOutTailPromptEnds = append(this.childOutTailPromptEnds, end-cut)
+		}
+	}
+	return lastStatus, prompts
 }
 
 // zsh appears to use this sequence to clear formatting and the rest of the line
@@ -1889,6 +1981,7 @@ func (this *ShellState) ParentInput(ctx context.Context, data []byte) []byte {
 		return nil
 
 	case stateNormal:
+		this.leaveAgentModeForInput(data)
 		if this.SpecialMode && this.ActiveFunction != "" {
 			if data[0] == 0x03 {
 				fmt.Fprintf(this.specialModeAnswerWriter(), "\n%sExited %s.%s\n",
@@ -2316,9 +2409,58 @@ func (this *ShellState) ActionModeStart() {
 func (this *ShellState) AgentModeChat() {
 	prompt := this.Prompt.String()
 	this.Prompt.Clear()
+	this.awaitingUserReply = false
 
 	log.Printf("Agent mode chat: %s\n", prompt)
 	this.agentModePrompt(prompt)
+}
+
+const userInputCallOutput = "The question was shown to the user. Their reply, if they give one, follows as the next user message."
+
+// waitForUserReply handles an Agent Mode user_input call. The call is answered
+// at once, so the history never holds a call without output (a later request
+// would fail on it), and the goal stays open for a reply: a line starting with
+// a capital letter goes to the agent (AgentModeChat), any other input leaves
+// Agent Mode (leaveAgentModeForInput). Before, every key went straight to the
+// shell until Ctrl-C, so the question could not be answered and a later
+// "!!goal" reached bash, which expanded "!!" to the previous command.
+func (this *ShellState) waitForUserReply(output *util.CompletionResponse, question string) {
+	this.History.AppendFunctionOutput(output.FunctionName, this.ActiveFunctionCallID, userInputCallOutput)
+	this.ActiveFunction = ""
+	this.ActiveFunctionCallID = ""
+	this.awaitingUserReply = true
+
+	writer := this.PromptAgentAnswerWriter
+	if writer == nil {
+		writer = this.PromptAnswerWriter
+	}
+	text := strings.TrimSpace(output.Completion)
+	if text != "" && !strings.HasSuffix(output.Completion, "\n") {
+		fmt.Fprint(writer, "\n")
+	}
+	// models often end their text with the same question they pass to
+	// user_input; printing both ran them together ("…?Would you like…?")
+	question = strings.TrimSpace(question)
+	if question != "" && !strings.HasSuffix(text, "?") && !strings.Contains(text, question) {
+		fmt.Fprintf(writer, "%s%s%s\n", this.Color.Answer, question, this.Color.Command)
+	}
+	fmt.Fprintf(writer, "%sReply with a line starting with a capital letter; any other input leaves agent mode.%s\n",
+		this.Color.Autosuggest, this.Color.Command)
+}
+
+// leaveAgentModeForInput ends an Agent Mode goal that waits for a reply when
+// the user types something other than a reply (a capital letter) or Ctrl-C:
+// a shell command, "!"/"@" for a new request, Enter, arrows... The input is
+// then handled as usual.
+func (this *ShellState) leaveAgentModeForInput(data []byte) {
+	if !this.awaitingUserReply || !this.isAgentMode() || len(data) == 0 {
+		return
+	}
+	if data[0] == 0x03 || unicode.IsUpper(rune(data[0])) {
+		return
+	}
+	log.Printf("Input instead of a reply, leaving agent mode")
+	this.clearSpecialMode()
 }
 
 func (this *ShellState) AgentModeFunctionResponse(output string) {
@@ -2579,8 +2721,7 @@ func (this *ShellState) AgentModeFunction(output *util.CompletionResponse) {
 			this.AgentModeFunctionResponse(modelStr)
 			return
 		}
-
-		fmt.Fprintf(this.PromptAnswerWriter, "%s%s%s\n", this.Color.Answer, question, this.Color.Command)
+		this.waitForUserReply(output, question)
 
 	case "finish":
 		log.Printf("Agent mode finishing: %s", output.FunctionParameters)
